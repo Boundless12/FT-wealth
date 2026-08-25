@@ -1,0 +1,9 @@
+# Python
+__pycache__/
+*.pyc
+
+# SQLite 数据库(可用 fetch_*.py 重新生成)
+ft_wealth.db
+
+# Claude Code 本地配置
+.claude/
