@@ -7,7 +7,7 @@
 3. 进球率预测法
 4. 六场预测法(W=3 D=1 L=0计分)
 5. 题材打分引擎:联赛四阶段权重(联赛初期/中期/争冠/保级)
-6. 记忆同奖回查(内存sqlite模拟历史库,竞彩奖金匹配历史赛果)
+6. 同奖回查(去水隐含概率分桶匹配历史赛果,真实库/竞彩奖金通用)
 7. 多模型加权融合输出综合概率
 8. 价值分析:基本面计算概率 vs 竞彩奖金隐含概率
 9. 风险标记汇总
@@ -16,7 +16,6 @@
 """
 import itertools
 import math
-import sqlite3
 from dataclasses import dataclass
 from typing import List, Dict, Optional
 
@@ -218,62 +217,6 @@ class ThemeScoring:
             "total_score": round(total_score, 2)
         }
 
-class MemoryOddsDB:
-    """内存SQLite模拟记忆同奖回查(竞彩);传统足彩不使用"""
-    def __init__(self):
-        self.conn = sqlite3.connect(":memory:")
-        cur = self.conn.cursor()
-        cur.execute("""CREATE TABLE IF NOT EXISTS history_match(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            league TEXT,
-            win_bonus REAL,
-            draw_bonus REAL,
-            lose_bonus REAL,
-            final_result TEXT -- W D L
-        )""")
-        # 插入几条演示样例历史数据
-        demo = [
-            ("英超", 2.30, 3.20, 2.70, "W"),
-            ("英超", 2.30, 3.20, 2.70, "D"),
-            ("英超", 2.30, 3.20, 2.70, "W"),
-            ("西甲", 2.15, 3.30, 3.00, "L")
-        ]
-        cur.executemany(
-            "INSERT INTO history_match(league,win_bonus,draw_bonus,lose_bonus,final_result) "
-            "VALUES (?,?,?,?,?)", demo)
-        self.conn.commit()
-
-    def query_same_odds(self, league: str, win: float, draw: float, lose: float,
-                        bucket: float = 0.05) -> Dict:
-        """查询同奖金历史赛果统计(去水隐含概率分桶匹配,欧赔/竞彩奖金通用)。"""
-        def _ip(w, d, l):
-            s = 1.0 / w + 1.0 / d + 1.0 / l
-            return (1.0 / w / s, 1.0 / d / s, 1.0 / l / s)
-
-        pw, pd, pl = _ip(win, draw, lose)
-        half = bucket / 2.0
-        cur = self.conn.cursor()
-        cur.execute(
-            "SELECT win_bonus, draw_bonus, lose_bonus, final_result "
-            "FROM history_match WHERE league=?", (league,))
-        matched = []
-        for w2, d2, l2, res in cur.fetchall():
-            pw2, pd2, pl2 = _ip(w2, d2, l2)
-            if abs(pw - pw2) < half and abs(pd - pd2) < half and abs(pl - pl2) < half:
-                matched.append(res)
-        total = len(matched)
-        if total == 0:
-            return {"count": 0, "note": "无匹配历史同奖记录"}
-        w_cnt = sum(1 for r in matched if r == "W")
-        d_cnt = sum(1 for r in matched if r == "D")
-        l_cnt = sum(1 for r in matched if r == "L")
-        return {
-            "count": total,
-            "win_rate": round(w_cnt / total * 100, 2),
-            "draw_rate": round(d_cnt / total * 100, 2),
-            "lose_rate": round(l_cnt / total * 100, 2)
-        }
-
 class ParlayMath:
     """过关/串关奖金计算(竞彩规则:单注 2 元)。"""
     # 各玩法最大关数(混合过关取最小值,木桶原则)
@@ -314,7 +257,7 @@ def calc_match_total_prob(
     theme_factor: MatchThemeFactor,
     match_odds: Optional[MatchOdds],
     league_name: str,
-    db: Optional[MemoryOddsDB] = None,
+    db=None,
     weights: Optional[Dict[str, float]] = None,
     theme_params: Optional[Dict[str, float]] = None
 ):
@@ -426,243 +369,3 @@ def calc_match_total_prob(
     report["risk_flags"] = risk_flags
     return report
 
-def print_report(report: dict):
-    """格式化打印输出报告"""
-    print("=" * 70)
-    print("====== 足彩概率计算综合报告(仅数学推演,不构成投注建议) ======")
-    print(f"【埃罗预测模型】 {report['elo_model']}")
-    print(f"【六场预测模型】 {report['six_game_model']}")
-    print(f"【进球率预测模型】 {report['goal_rate_model']}")
-    print(f"【题材打分模型】 {report['theme_score_model']}")
-    print(f"\n【多模型融合 基本面综合概率】主胜:{report['fusion_fundamental_prob']['win']}% 平:{report['fusion_fundamental_prob']['draw']}% 客胜:{report['fusion_fundamental_prob']['lose']}%")
-    if report.get("risk_flags"):
-        print(f"【风险标记】 {'; '.join(report['risk_flags'])}")
-    if report["odds_analysis"] is not None:
-        print(f"\n【竞彩奖金剥离抽水后隐含概率】{report['odds_analysis']},返还率:{report['odds_analysis']['return_rate']}%")
-        print(f"【同奖历史记忆回查结果】{report['memory_same_odds']}")
-        print(f"【价值分析(基本面-赔率隐含概率)】{report['value_analysis']}")
-    print("=" * 70)
-
-# ======================== DEMO / 命令行运行 ========================
-def _to_last6(s: Optional[str]) -> List[str]:
-    """把 'WWDWL' 之类字符串解析成近6场列表"""
-    s = (s or "WDLWDL").upper()
-    return [c for c in s if c in "WDL"][:6]
-
-
-def build_odds_db():
-    """同奖回查库:真实库(Store)有历史数据则用真实,否则回退内存演示。"""
-    try:
-        from store import Store
-        st = Store()
-        if st.conn.execute("SELECT COUNT(*) FROM same_odds_history").fetchone()[0] > 0:
-            return st
-        st.close()
-    except Exception:
-        pass
-    return MemoryOddsDB()
-
-
-def interactive():
-    """交互式单场预测:逐项输入,回车用默认值。"""
-    print("=" * 70)
-    print("单场足彩概率计算(回车用默认值;仅数学推演,不构成投注建议)")
-    print("=" * 70)
-
-    def ask_f(prompt, default):
-        s = input(f"{prompt} (回车={default}): ").strip()
-        if not s:
-            return default
-        try:
-            return float(s)
-        except ValueError:
-            print(f"  无法解析 '{s}',用默认 {default}")
-            return default
-
-    def ask_i(prompt, default):
-        s = input(f"{prompt} (回车={default}): ").strip()
-        if not s:
-            return default
-        try:
-            return int(s)
-        except ValueError:
-            print(f"  无法解析 '{s}',用默认 {default}")
-            return default
-
-    home_data = TeamBasicData(
-        team_name="主队",
-        league_point=ask_f("主队联赛积分", 50.0),
-        avg_goals_for=ask_f("主队场均进球", 1.5),
-        avg_goals_against=ask_f("主队场均失球", 1.0),
-        last6=_to_last6(input("主队近6场(如 WWDLWD,回车=WDLWDL): ").strip()),
-        is_cup_match=input("是否杯赛(回车=否,输入 y=是): ").strip().lower() == "y",
-        league_round=ask_i("联赛轮次", 12),
-        historical_point_diff=0.0,
-    )
-    away_data = TeamBasicData(
-        team_name="客队",
-        league_point=ask_f("客队联赛积分", 40.0),
-        avg_goals_for=ask_f("客队场均进球", 1.3),
-        avg_goals_against=ask_f("客队场均失球", 1.4),
-        last6=_to_last6(input("客队近6场(如 DLLWDL,回车=DLLWDL): ").strip()),
-        is_cup_match=home_data.is_cup_match,
-        league_round=home_data.league_round,
-        historical_point_diff=0.0,
-    )
-    theme = MatchThemeFactor(
-        strength_diff_score=ask_f("题材-实力分(0~10)", 5.0),
-        recent_form_score=ask_f("题材-状态分(0~10)", 5.0),
-        h2h_score=ask_f("题材-交锋分(0~10)", 5.0),
-        motivation_score=ask_f("题材-战意分(0~10)", 5.0),
-    )
-
-    win_s = input("胜奖金(回车跳过=传统足彩,无奖金): ").strip()
-    if win_s:
-        try:
-            match_odds = MatchOdds(float(win_s),
-                                   float(input("平奖金: ")),
-                                   float(input("负奖金: ")))
-            league = input("联赛名(回车=英超): ").strip() or "英超"
-        except ValueError:
-            print("奖金解析失败,按传统足彩处理")
-            match_odds = None
-            league = "英超"
-    else:
-        match_odds = None
-        league = "英超"
-
-    db = build_odds_db()
-    res = calc_match_total_prob(home_data, away_data, theme, match_odds, league, db=db)
-    print()
-    print_report(res)
-
-
-if __name__ == "__main__":
-    import argparse
-    import sys
-
-    if len(sys.argv) == 1:
-        interactive()
-        sys.exit(0)
-    parser = argparse.ArgumentParser(
-        description="足彩概率计算工具(仅数学推演,不构成投注建议)")
-    # 主队
-    parser.add_argument("--home_point", type=float, default=None, help="主队当前联赛积分")
-    parser.add_argument("--home_gf", type=float, default=None, help="主队场均进球")
-    parser.add_argument("--home_ga", type=float, default=None, help="主队场均失球")
-    parser.add_argument("--last6_home", type=str, default=None, help="主队近6场,如 WWDWL")
-    # 客队
-    parser.add_argument("--away_point", type=float, default=None, help="客队当前联赛积分")
-    parser.add_argument("--away_gf", type=float, default=None, help="客队场均进球")
-    parser.add_argument("--away_ga", type=float, default=None, help="客队场均失球")
-    parser.add_argument("--last6_away", type=str, default=None, help="客队近6场,如 DLLWD")
-    # 通用
-    parser.add_argument("--round", type=int, default=None, help="联赛轮次")
-    parser.add_argument("--hist_diff", type=float, default=0.0, help="主队相对客队历史实力差")
-    parser.add_argument("--cup", action="store_true", help="杯赛标记")
-    parser.add_argument("--league", type=str, default="英超", help="联赛名字")
-    # 题材四因子
-    parser.add_argument("--strength", type=float, default=None, help="实力分 0~10")
-    parser.add_argument("--form", type=float, default=None, help="近期状态分 0~10")
-    parser.add_argument("--h2h", type=float, default=None, help="交锋往绩分 0~10")
-    parser.add_argument("--motivation", type=float, default=None, help="战意分 0~10")
-    # 竞彩奖金(三者都传才启用,否则按传统足彩处理)
-    parser.add_argument("--win", type=float, default=None, help="胜奖金")
-    parser.add_argument("--draw", type=float, default=None, help="平奖金")
-    parser.add_argument("--lose", type=float, default=None, help="负奖金")
-    parser.add_argument("--demo", action="store_true", help="运行内置演示示例")
-    args = parser.parse_args()
-
-    db_inst = build_odds_db()
-
-    if args.home_point is not None or args.away_point is not None:
-        # ===== 命令行模式 =====
-        home_data = TeamBasicData(
-            team_name="主队",
-            league_point=args.home_point if args.home_point is not None else 0,
-            avg_goals_for=args.home_gf if args.home_gf is not None else 1.5,
-            avg_goals_against=args.home_ga if args.home_ga is not None else 1.0,
-            last6=_to_last6(args.last6_home),
-            is_cup_match=args.cup,
-            league_round=args.round if args.round is not None else 12,
-            historical_point_diff=args.hist_diff,
-        )
-        away_data = TeamBasicData(
-            team_name="客队",
-            league_point=args.away_point if args.away_point is not None else 0,
-            avg_goals_for=args.away_gf if args.away_gf is not None else 1.5,
-            avg_goals_against=args.away_ga if args.away_ga is not None else 1.0,
-            last6=_to_last6(args.last6_away),
-            is_cup_match=args.cup,
-            league_round=args.round if args.round is not None else 12,
-            historical_point_diff=0.0,
-        )
-        theme_input = MatchThemeFactor(
-            strength_diff_score=args.strength if args.strength is not None else 5.0,
-            recent_form_score=args.form if args.form is not None else 5.0,
-            h2h_score=args.h2h if args.h2h is not None else 5.0,
-            motivation_score=args.motivation if args.motivation is not None else 5.0,
-        )
-        if args.win is not None and args.draw is not None and args.lose is not None:
-            match_odds_demo = MatchOdds(args.win, args.draw, args.lose)
-        else:
-            match_odds_demo = None
-        res = calc_match_total_prob(
-            home_team=home_data,
-            away_team=away_data,
-            theme_factor=theme_input,
-            match_odds=match_odds_demo,
-            league_name=args.league,
-            db=db_inst,
-        )
-        print_report(res)
-    elif args.demo:
-        # ===== 内置 DEMO 模式 =====
-        home_data = TeamBasicData(
-            team_name="主队A",
-            league_point=50,
-            avg_goals_for=1.70,
-            avg_goals_against=0.90,
-            last6=["W", "W", "D", "L", "W", "D"],
-            is_cup_match=False,
-            league_round=12,
-            historical_point_diff=0,
-        )
-        away_data = TeamBasicData(
-            team_name="客队B",
-            league_point=40,
-            avg_goals_for=1.30,
-            avg_goals_against=1.40,
-            last6=["D", "L", "L", "W", "D", "L"],
-            is_cup_match=False,
-            league_round=12,
-        )
-        theme_input = MatchThemeFactor(
-            strength_diff_score=6.2,
-            recent_form_score=5.8,
-            h2h_score=5.0,
-            motivation_score=4.5,
-        )
-        match_odds_demo = MatchOdds(win_bonus=2.30, draw_bonus=3.20, lose_bonus=2.70)
-
-        res1 = calc_match_total_prob(
-            home_team=home_data,
-            away_team=away_data,
-            theme_factor=theme_input,
-            match_odds=match_odds_demo,
-            league_name="英超",
-            db=db_inst,
-        )
-        print_report(res1)
-
-        print("\n" + "#" * 60 + "\n")
-        # 示例2:传统足彩14场,无奖金,match_odds=None
-        res2 = calc_match_total_prob(
-            home_team=home_data,
-            away_team=away_data,
-            theme_factor=theme_input,
-            match_odds=None,
-            league_name="英超",
-            db=db_inst,
-        )
-        print_report(res2)

@@ -7,6 +7,8 @@ import config
 
 # 同奖回查:去水隐含概率分桶步长(0.05 约对应竞彩奖金量化粒度)
 PROB_BUCKET = 0.05
+WIDE_BUCKET = 0.10   # 默认桶样本不足时放宽到的桶宽
+MIN_SAMPLES = 10     # 默认桶样本低于此值则自动放宽
 
 
 def implied_probs(win: float, draw: float, lose: float):
@@ -47,7 +49,13 @@ CREATE TABLE IF NOT EXISTS jingcai_match (
 );
 
 CREATE TABLE IF NOT EXISTS same_odds_history (
+  match_id TEXT PRIMARY KEY,      -- okooo 全局 match_id,幂等 upsert 键
+  date TEXT,                      -- 比赛日期 YYYY-MM-DD
   league TEXT,
+  home TEXT,                      -- 中文主队名(okooo 开奖页)
+  away TEXT,                      -- 中文客队名
+  fthg INTEGER,                   -- 全场主队进球
+  ftag INTEGER,                   -- 全场客队进球
   win_bonus REAL,
   draw_bonus REAL,
   lose_bonus REAL,
@@ -83,12 +91,14 @@ class Store:
 
     def _init_schema(self):
         self.conn.executescript(SCHEMA)
-        # 迁移:为旧 same_odds_history 表补去水概率列
+        # 迁移:为旧 same_odds_history 表补去水概率/队名/比分列
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(same_odds_history)")}
-        for col in ("p_win", "p_draw", "p_lose"):
+        for col, typ in (("p_win", "REAL"), ("p_draw", "REAL"), ("p_lose", "REAL"),
+                         ("home", "TEXT"), ("away", "TEXT"),
+                         ("fthg", "INTEGER"), ("ftag", "INTEGER")):
             if col not in cols:
                 self.conn.execute(
-                    f"ALTER TABLE same_odds_history ADD COLUMN {col} REAL")
+                    f"ALTER TABLE same_odds_history ADD COLUMN {col} {typ}")
         self.conn.commit()
 
     # ---------- fixture 写入 ----------
@@ -146,38 +156,75 @@ class Store:
         for r in rows:
             pw, pd, pl = implied_probs(r["win_bonus"], r["draw_bonus"], r["lose_bonus"])
             r["p_win"], r["p_draw"], r["p_lose"] = pw, pd, pl
-        sql = ("INSERT INTO same_odds_history "
-               "(league, win_bonus, draw_bonus, lose_bonus, p_win, p_draw, p_lose, result) "
-               "VALUES (:league, :win_bonus, :draw_bonus, :lose_bonus, "
-               ":p_win, :p_draw, :p_lose, :result)")
+        sql = ("INSERT OR REPLACE INTO same_odds_history "
+               "(match_id, date, league, home, away, fthg, ftag, "
+               "win_bonus, draw_bonus, lose_bonus, p_win, p_draw, p_lose, result) "
+               "VALUES (:match_id, :date, :league, :home, :away, :fthg, :ftag, "
+               ":win_bonus, :draw_bonus, :lose_bonus, :p_win, :p_draw, :p_lose, :result)")
         self.conn.executemany(sql, rows)
         self.conn.commit()
 
+    def upsert_team_score(self, rows: List[dict]):
+        """补全队名+全场比分:按 match_id 幂等,不覆盖已有欧赔列。"""
+        sql = ("INSERT INTO same_odds_history "
+               "(match_id, date, league, home, away, fthg, ftag, result) "
+               "VALUES (:match_id, :date, :league, :home, :away, :fthg, :ftag, :result) "
+               "ON CONFLICT(match_id) DO UPDATE SET "
+               "home=excluded.home, away=excluded.away, "
+               "fthg=excluded.fthg, ftag=excluded.ftag, "
+               "league=excluded.league, result=excluded.result")
+        self.conn.executemany(sql, rows)
+        self.conn.commit()
+
+    def result_rows(self, league: str) -> List[sqlite3.Row]:
+        """某联赛按日期升序的赛果行(含队名+全场比分),供基本面重建。"""
+        cur = self.conn.execute(
+            "SELECT date, home, away, fthg, ftag, result FROM same_odds_history "
+            "WHERE league=? AND fthg IS NOT NULL AND home IS NOT NULL "
+            "ORDER BY date, home, away", (league,))
+        return cur.fetchall()
+
     def query_same_odds(self, league: str, win: float, draw: float, lose: float,
-                        bucket: float = PROB_BUCKET) -> Dict:
+                        bucket: float = PROB_BUCKET,
+                        min_samples: int = MIN_SAMPLES) -> Dict:
         """同奖回查:按去水隐含概率分桶匹配(欧赔/竞彩奖金通用),统计 W/D/L 分布。
 
         将查询三路赔率去水成隐含概率,在历史库中找落入同一概率桶(±bucket/2)的场次。
+        若默认桶样本数 < min_samples,自动放宽到 WIDE_BUCKET 再查,并在结果里带上
+        实际使用的桶宽(bucket 字段)。
         """
         pw, pd, pl = implied_probs(win, draw, lose)
-        half = bucket / 2.0
-        cur = self.conn.execute(
-            "SELECT result FROM same_odds_history WHERE league=? "
-            "AND ABS(p_win - ?) < ? AND ABS(p_draw - ?) < ? AND ABS(p_lose - ?) < ?",
-            (league, pw, half, pd, half, pl, half))
-        rows = cur.fetchall()
-        total = len(rows)
-        if total == 0:
-            return {"count": 0, "note": "无匹配历史同奖记录"}
-        w = sum(1 for (r,) in rows if r == "W")
-        d = sum(1 for (r,) in rows if r == "D")
-        l = sum(1 for (r,) in rows if r == "L")
-        return {
-            "count": total,
-            "win_rate": round(w / total * 100, 2),
-            "draw_rate": round(d / total * 100, 2),
-            "lose_rate": round(l / total * 100, 2),
-        }
+        # 候选桶宽:先请求值,再(更宽时)放宽值;先窄后宽,命中阈值即返回
+        buckets = [bucket]
+        if WIDE_BUCKET > bucket:
+            buckets.append(WIDE_BUCKET)
+        last = None
+        for b in buckets:
+            half = b / 2.0
+            cur = self.conn.execute(
+                "SELECT result FROM same_odds_history WHERE league=? "
+                "AND ABS(p_win - ?) < ? AND ABS(p_draw - ?) < ? AND ABS(p_lose - ?) < ?",
+                (league, pw, half, pd, half, pl, half))
+            rows = cur.fetchall()
+            total = len(rows)
+            if total == 0:
+                last = {"count": 0, "bucket": round(b, 2),
+                        "note": "无匹配历史同奖记录"}
+                continue
+            w = sum(1 for (r,) in rows if r == "W")
+            d = sum(1 for (r,) in rows if r == "D")
+            l = sum(1 for (r,) in rows if r == "L")
+            res = {
+                "count": total,
+                "win_rate": round(w / total * 100, 2),
+                "draw_rate": round(d / total * 100, 2),
+                "lose_rate": round(l / total * 100, 2),
+                "bucket": round(b, 2),
+            }
+            last = res
+            if total >= min_samples:
+                return res
+        return last
 
     # ---------- fixture 查询(回测用) ----------
     def fixtures(self, league: str, season: str) -> List[sqlite3.Row]:

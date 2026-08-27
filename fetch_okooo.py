@@ -38,7 +38,7 @@ def sleep_jitter(seconds: float):
 
 
 def fetch_kaijiang(date: str) -> list:
-    """抓开奖页,返回 [{match_id, league, home, away, ft_score, result}]。"""
+    """抓开奖页,返回 [{match_id, league, home, away, fthg, ftag, result}]。"""
     resp = requests.get(KAJIANG_URL,
                         params={"StartDate": date, "EndDate": date},
                         headers=HEADERS, timeout=30)
@@ -54,6 +54,10 @@ def fetch_kaijiang(date: str) -> list:
         teams = re.findall(r'namebox link_blue[^>]*>([^<]+)<', tr)
         if len(teams) < 2:
             continue
+        # 全场比分:<td class="border2">X-Y</td>(半场是 <td>X-Y</td>、奖金是小数、半全场在 <b> 内)
+        ft = re.search(r'<td class="border2">(\d+)-(\d+)</td>', tr)
+        if not ft:
+            continue
         # 胜平负赛果:该行第一个 font_red 数字(3/1/0)
         result = re.search(r'<b class="font_red">([310])</b>', tr)
         if not result:
@@ -63,6 +67,8 @@ def fetch_kaijiang(date: str) -> list:
             "league": league.group(1) if league else "",
             "home": teams[0],
             "away": teams[1],
+            "fthg": int(ft.group(1)),
+            "ftag": int(ft.group(2)),
             "result": RESULT_MAP[result.group(1)],
         })
     return rows
@@ -92,37 +98,78 @@ def request_with_retry(fn, label: str, retries: int = 2):
     return None
 
 
-def main():
-    ap = argparse.ArgumentParser(description="抓澳客竞彩历史赛果+欧赔落库")
-    ap.add_argument("--start", required=True, help="开始日期 YYYY-MM-DD")
-    ap.add_argument("--end", required=True, help="结束日期 YYYY-MM-DD")
-    ap.add_argument("--sleep", type=float, default=DEFAULT_SLEEP,
-                    help=f"请求间隔秒(默认 {DEFAULT_SLEEP},加 ±20%% 抖动)")
-    args = ap.parse_args()
-
+def date_range(start: str, end: str) -> list:
+    """闭区间 [start, end] 的 ISO 日期列表。"""
     dates = []
-    cur = datetime.date.fromisoformat(args.start)
-    end = datetime.date.fromisoformat(args.end)
-    while cur <= end:
+    cur = datetime.date.fromisoformat(start)
+    stop = datetime.date.fromisoformat(end)
+    while cur <= stop:
         dates.append(cur.isoformat())
         cur += datetime.timedelta(days=1)
+    return dates
 
-    # 第一遍:拉全日期范围的欧赔,建全局 match_id -> [胜,平,负]
+
+def main():
+    ap = argparse.ArgumentParser(description="抓澳客竞彩历史赛果+欧赔落库")
+    ap.add_argument("--start", required=True, help="开始日期 YYYY-MM-DD(开奖/比赛日)")
+    ap.add_argument("--end", required=True, help="结束日期 YYYY-MM-DD(开奖/比赛日)")
+    ap.add_argument("--pad", type=int, default=2,
+                    help="endodds 期号窗口相对开奖日期两侧各扩展的天数(默认 2)")
+    ap.add_argument("--sleep", type=float, default=DEFAULT_SLEEP,
+                    help=f"请求间隔秒(默认 {DEFAULT_SLEEP},加 ±20%% 抖动)")
+    ap.add_argument("--team-score", action="store_true",
+                    help="只补全队名+全场比分(跳过欧赔,按 match_id 幂等更新)")
+    args = ap.parse_args()
+
+    kai_dates = date_range(args.start, args.end)
+
+    if args.team_score:
+        store = Store()
+        total = 0
+        for i, date in enumerate(kai_dates, 1):
+            kaijiang = request_with_retry(lambda d=date: fetch_kaijiang(d), f"开奖 {date}")
+            if kaijiang is None:
+                print(f"  [{i}/{len(kai_dates)}] 开奖 {date}: 失败")
+                sleep_jitter(args.sleep)
+                continue
+            rows = [{
+                "match_id": k["match_id"], "date": date, "league": k["league"],
+                "home": k["home"], "away": k["away"],
+                "fthg": k["fthg"], "ftag": k["ftag"], "result": k["result"],
+            } for k in kaijiang]
+            if rows:
+                store.upsert_team_score(rows)
+                total += len(rows)
+            print(f"  [{i}/{len(kai_dates)}] {date}: 开奖 {len(kaijiang)} 场, 补全 {len(rows)} 场")
+            sleep_jitter(args.sleep)
+        store.close()
+        print(f"完成,累计补全 {total} 场队名比分")
+        return
+
+    # endodds 按「竞彩期号」、开奖页按「比赛日」两套日期,期号通常早于/等于比赛日。
+    # 拉期号窗口两侧各扩 pad 天,确保开奖窗口内每场的 match_id 都能命中全局欧赔。
+    odds_start = (datetime.date.fromisoformat(args.start)
+                  - datetime.timedelta(days=args.pad)).isoformat()
+    odds_end = (datetime.date.fromisoformat(args.end)
+                + datetime.timedelta(days=args.pad)).isoformat()
+    odds_dates = date_range(odds_start, odds_end)
+
+    # 第一遍:拉期号窗口的欧赔,建全局 match_id -> [胜,平,负]
     global_odds = {}
-    for i, date in enumerate(dates, 1):
+    for i, date in enumerate(odds_dates, 1):
         data = request_with_retry(lambda d=date: fetch_endodds(d), f"endodds {date}")
         if data is not None:
             global_odds.update(data)
-        print(f"  [{i}/{len(dates)}] endodds {date}: {len(data or {})} 场")
+        print(f"  [{i}/{len(odds_dates)}] endodds {date}: {len(data or {})} 场")
         sleep_jitter(args.sleep)
 
     # 第二遍:拉开奖页,按 match_id 与全局欧赔 join(解耦日期)
     store = Store()
     total = 0
-    for i, date in enumerate(dates, 1):
+    for i, date in enumerate(kai_dates, 1):
         kaijiang = request_with_retry(lambda d=date: fetch_kaijiang(d), f"开奖 {date}")
         if kaijiang is None:
-            print(f"  [{i}/{len(dates)}] 开奖 {date}: 失败")
+            print(f"  [{i}/{len(kai_dates)}] 开奖 {date}: 失败")
             sleep_jitter(args.sleep)
             continue
 
@@ -136,7 +183,13 @@ def main():
             except ValueError:
                 continue
             rows.append({
+                "match_id": k["match_id"],
+                "date": date,
                 "league": k["league"],
+                "home": k["home"],
+                "away": k["away"],
+                "fthg": k["fthg"],
+                "ftag": k["ftag"],
                 "win_bonus": w,
                 "draw_bonus": d,
                 "lose_bonus": l,
@@ -145,7 +198,7 @@ def main():
         if rows:
             store.insert_same_odds(rows)
             total += len(rows)
-        print(f"  [{i}/{len(dates)}] {date}: 开奖 {len(kaijiang)} 场, 命中欧赔 {len(rows)} 场")
+        print(f"  [{i}/{len(kai_dates)}] {date}: 开奖 {len(kaijiang)} 场, 命中欧赔 {len(rows)} 场")
         sleep_jitter(args.sleep)
 
     store.close()

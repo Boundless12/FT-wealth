@@ -123,17 +123,8 @@ export FOOTBALL_DATA_TOKEN=你的token   # Windows PowerShell: $env:FOOTBALL_DAT
 ### 预测
 
 ```bash
-# ① 实盘预测（推荐，全自动）：拉今日竞彩场次 + 基本面 → 输出预测 + 价值分析 + 落库
+# 实盘预测（全自动）：拉今日竞彩场次 + 自建 okooo 基本面 → 输出预测 + 价值分析 + 落库
 python predict_live.py
-
-# ② 单场手动预测（交互式，推荐）：回车用默认值逐项输入，无需记参数名
-python football_prob.py
-
-# ③ 单场手动预测（命令行）：适合脚本/批量调用
-python football_prob.py --home_point 50 --away_point 40 \
-    --home_gf 1.7 --home_ga 0.9 --last6_home WWDLWD \
-    --away_gf 1.3 --away_ga 1.4 --last6_away DLLWDL \
-    --round 12 --win 2.30 --draw 3.20 --lose 2.70
 ```
 
 ### 回测与调参（轨A）
