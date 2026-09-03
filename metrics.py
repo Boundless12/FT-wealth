@@ -69,21 +69,30 @@ def calibration(records, n_bins=10):
     return out
 
 
-def value_bets(records, threshold=0.0):
-    """返回 (record, key) 列表:pred - implied > threshold 的价值注。"""
+def value_bets(records, threshold=0.0, favorite_only=False):
+    """返回 (record, key) 列表:pred - implied > threshold 的价值注。
+
+    favorite_only=True 时只保留「押市场热门方向」(最低赔/最高隐含)的注,
+    剔除押冷门方向的注(思路3:冷门价值注 ROI 显著更差)。
+    """
     bets = []
     for r in records:
+        favk = None
+        if favorite_only:
+            favk = min(KEYS, key=lambda k: r["odds"].get(k, 1e9))
         for k in KEYS:
             if r["odds"].get(k) is None:
+                continue
+            if favorite_only and k != favk:
                 continue
             if r["pred"][k] - r["implied"][k] > threshold:
                 bets.append((r, k))
     return bets
 
 
-def value_roi(records, threshold=0.0):
+def value_roi(records, threshold=0.0, favorite_only=False):
     """价值投注 ROI:每注 1 单位,命中赚 odds-1,未中亏 1。"""
-    bets = value_bets(records, threshold)
+    bets = value_bets(records, threshold, favorite_only)
     if not bets:
         return None
     pnl = 0.0

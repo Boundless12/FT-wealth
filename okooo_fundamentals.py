@@ -5,6 +5,7 @@
 from collections import defaultdict
 
 import backtest
+import config
 from store import Store
 
 _FTR = {"W": "H", "D": "D", "L": "A"}
@@ -20,15 +21,18 @@ def build_state(rows):
     """rows: result_rows 返回行(date/home/away/fthg/ftag/result)。重建 state + h2h。
 
     按日期升序回放,TeamState 累积积分/进球/近6场;h2h 用 frozenset((home,away)) 键。
+    每队按 _season_start_year(date) 分赛季建 TeamState,赛季切换重置积分/进球/近6场。
     """
     state = {}
+    season_of = {}
     h2h = defaultdict(list)
     for r in sorted(rows, key=lambda x: (x["date"], x["home"], x["away"])):
         if r["fthg"] is None or r["home"] is None:
             continue
         home, away = r["home"], r["away"]
-        hs = state.setdefault(home, backtest.TeamState())
-        as_ = state.setdefault(away, backtest.TeamState())
+        season = _season_start_year(r["date"])
+        hs = backtest.get_season_state(state, season_of, home, season)
+        as_ = backtest.get_season_state(state, season_of, away, season)
         hs.update(r["fthg"], r["ftag"], True)
         as_.update(r["fthg"], r["ftag"], False)
         h2h[frozenset((home, away))].append((home, away, _FTR.get(r["result"], "D")))
@@ -58,7 +62,14 @@ def prior_season_points(rows):
 
 
 def fundamentals_for(store: Store, league: str) -> dict:
-    """某联赛基本面:{state, h2h, prior_pts}。"""
-    rows = store.result_rows(league)
+    """某联赛基本面:{state, h2h, prior_pts}。
+
+    杯赛族(欧冠/欧联/欧协联)按队名跨族聚合历史,避免「fixture 在欧联但历史在欧冠」漏数。
+    """
+    fam = config.cup_family(league)
+    if fam:
+        rows = store.result_rows_multi(config.CUP_FAMILIES[fam])
+    else:
+        rows = store.result_rows(league)
     state, h2h = build_state(rows)
     return {"state": state, "h2h": h2h, "prior_pts": prior_season_points(rows)}

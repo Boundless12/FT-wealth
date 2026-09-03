@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1a73e8">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="icon" type="image/png" href="/icon-192.png">
+<title>足彩跟盘看板</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --bg: #f4f5f7; --card: #fff; --text: #1f2430; --muted: #8a90a0;
+    --line: #e6e8ee; --accent: #1a73e8; --warn: #e53935;
+  }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+      "Microsoft YaHei", sans-serif;
+    background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 12px 12px 40px; }
+  header { display: flex; justify-content: space-between; align-items: baseline; padding: 8px 2px 14px; }
+  h1 { font-size: 20px; font-weight: 700; }
+  .meta { font-size: 12px; color: var(--muted); text-align: right; }
+
+  .cards { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-bottom: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 10px; }
+  .card .label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .card .value { font-size: 19px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .card .sub { font-size: 11px; color: var(--muted); margin-top: 4px; }
+
+  .panel { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin-bottom: 14px; }
+  .section-title { font-size: 14px; font-weight: 600; margin-bottom: 10px; }
+
+  .match { padding: 12px 2px; border-bottom: 1px solid var(--line); }
+  .match:last-child { border-bottom: none; }
+  .m-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+  .league { font-size: 11px; color: var(--muted); }
+  .delta { font-size: 11px; color: var(--accent); font-weight: 600; }
+  .teams { font-size: 15px; font-weight: 600; margin-bottom: 8px; }
+  .teams .kick { font-weight: 400; font-size: 12px; color: var(--muted); margin-left: 6px; }
+  .odds3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 8px; }
+  .odd { border: 1px solid var(--line); border-radius: 8px; padding: 6px 4px; text-align: center; }
+  .odd .lbl { font-size: 11px; color: var(--muted); }
+  .odd .o { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .odd .p { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .odd.fav { border-color: var(--accent); background: rgba(26,115,232,.06); }
+  .odd.fav .lbl, .odd.fav .o { color: var(--accent); }
+  .m-foot { font-size: 11px; color: var(--muted); }
+
+  .leg { display: flex; align-items: baseline; gap: 6px; font-size: 13px; padding: 4px 0; }
+  .leg .idx { flex: none; width: 18px; height: 18px; line-height: 18px; text-align: center;
+    background: var(--accent); color: #fff; border-radius: 50%; font-size: 11px; font-weight: 700; }
+  .leg .pick { font-weight: 600; color: var(--accent); }
+  .leg .stat { margin-left: auto; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .p-foot { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); font-size: 12px; }
+  .p-foot b { color: var(--accent); font-variant-numeric: tabular-nums; }
+
+  .empty { text-align: center; color: var(--muted); padding: 28px 0; font-size: 13px; }
+  .warn { color: var(--warn); }
+  .refresh { font-size: 12px; color: var(--accent); cursor: pointer; border: none; background: none; }
+  .footnote { font-size: 11px; color: var(--muted); line-height: 1.6; margin-top: 2px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>足彩跟盘看板</h1>
+    <div>
+      <button class="refresh" id="refresh">刷新</button>
+      <div class="meta" id="meta">加载中…</div>
+    </div>
+  </header>
+
+  <section class="cards" id="cards"></section>
+
+  <section class="panel">
+    <div class="section-title">在售场次 · 欧赔去水</div>
+    <div id="matches"></div>
+  </section>
+
+  <section class="panel">
+    <div class="section-title">竞彩 3串1 方案推选</div>
+    <div id="parlay"></div>
+  </section>
+
+  <section class="panel">
+    <div class="section-title">胜负彩14场 方案推选</div>
+    <div id="wdl14"></div>
+  </section>
+
+  <section class="panel">
+    <div class="section-title">任选9 方案推选</div>
+    <div id="ren9"></div>
+  </section>
+
+  <div class="footnote" id="footnote">
+    ⚠️ 市场有效, 无正期望优势; 押最可能方向长期亏欧赔/竞彩抽水。本页仅作参考, 非盈利建议。
+  </div>
+</div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"]/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+const DIRS = ["胜", "平", "负"];
+
+function renderCards(d) {
+  const el = $("#cards");
+  let avgRR = "—", maxProb = "—";
+  if (d.matches && d.matches.length) {
+    avgRR = (d.matches.reduce((s, m) => s + m.rr, 0) / d.matches.length).toFixed(1) + "%";
+    const top = d.matches.reduce((a, b) => (a.prob[a.fav === "胜" ? 0 : a.fav === "平" ? 1 : 2] >=
+      b.prob[b.fav === "胜" ? 0 : b.fav === "平" ? 1 : 2] ? a : b));
+    const pi = top.fav === "胜" ? 0 : top.fav === "平" ? 1 : 2;
+    maxProb = top.prob[pi].toFixed(1) + "%";
+  }
+  let ren9Hit = "—";
+  if (d.ren9 && d.ren9.picks && d.ren9.picks.length) {
+    ren9Hit = (d.ren9.picks.reduce((s, p) => s * p.prob / 100, 1) * 100).toFixed(2) + "%";
+  }
+  const cells = [
+    { label: "在售场次", value: d.n_matches ?? "—", sub: "欧赔去水可售" },
+    { label: "平均返还率", value: avgRR, sub: "越高抽水越低" },
+    { label: "最强热门", value: maxProb, sub: "单场最可能方向" },
+    { label: "任九全中率", value: ren9Hit, sub: "9场去水·独立估算" },
+  ];
+  el.innerHTML = cells.map((c) => `
+    <div class="card">
+      <div class="label">${c.label}</div>
+      <div class="value">${c.value}</div>
+      <div class="sub">${c.sub}</div>
+    </div>`).join("");
+}
+
+function renderMatches(matches) {
+  const el = $("#matches");
+  if (!matches || !matches.length) {
+    el.innerHTML = '<div class="empty">暂无在售场次</div>';
+    return;
+  }
+  el.innerHTML = matches.map((m) => {
+    const cells = DIRS.map((dir, i) => {
+      const fav = m.fav === dir;
+      return `<div class="odd${fav ? " fav" : ""}">
+        <div class="lbl">${dir}</div>
+        <div class="o">${m.odds[i] != null ? m.odds[i].toFixed(2) : "—"}</div>
+        <div class="p">${m.prob[i] != null ? m.prob[i].toFixed(1) + "%" : "—"}</div>
+      </div>`;
+    }).join("");
+    return `<div class="match">
+      <div class="m-top"><span class="league">${esc(m.league)}</span><span class="delta">距开赛 ${esc(m.delta)}</span></div>
+      <div class="teams">${esc(m.home)} <span class="mono">vs</span> ${esc(m.away)}<span class="kick">${esc(m.kickoff)}</span></div>
+      <div class="odds3">${cells}</div>
+      <div class="m-foot">返还率 ${m.rr}% · 最可能 <b class="mono">${esc(m.fav)}</b> · 源 ${esc(m.src)}</div>
+    </div>`;
+  }).join("");
+}
+
+function renderParlay(parlay) {
+  const el = $("#parlay");
+  if (!parlay || !parlay.groups || !parlay.groups.length) {
+    el.innerHTML = '<div class="empty">暂无3串1 方案</div>';
+    return;
+  }
+  el.innerHTML = parlay.groups.map((g) => {
+    const legs = (g.legs || []).map((l) => `
+      <div class="leg">
+        <span class="idx">${esc(l.pick[0])}</span>
+        <span>${esc(l.league)} ${esc(l.home)} vs ${esc(l.away)}<span class="kick">${esc(l.kickoff)}</span></span>
+        <span class="pick">${esc(l.pick)}</span>
+        <span class="stat">${l.prob}% · ${l.odds.toFixed(2)} · ${esc(l.delta)}</span>
+      </div>`).join("");
+    return `<div class="p-foot">
+      <div class="m-foot"><b>${esc(g.name)}</b> · ${esc(g.desc)} · 全中率 ${g.hit}% · 欧赔串 ${g.odds_parlay.toFixed(2)}</div>
+      ${legs}
+    </div>`;
+  }).join("");
+}
+
+function renderWdl14(wdl14) {
+  const el = $("#wdl14");
+  if (!wdl14 || !wdl14.picks || !wdl14.picks.length) {
+    el.innerHTML = '<div class="empty">暂无胜负彩14场 方案</div>';
+    return;
+  }
+  const head = `<div class="p-foot" style="border-top:none;padding-top:0;margin-bottom:10px;">
+    第 ${esc(wdl14.period)} 期 · 全部 ${wdl14.n_total} 场 · 命中14/14才中奖</div>`;
+  const picks = wdl14.picks.map((p) => `
+    <div class="leg">
+      <span class="idx">${p.idx}</span>
+      <span>${esc(p.league)} ${esc(p.home)} vs ${esc(p.away)}<span class="kick">${esc(p.kickoff)}</span></span>
+      <span class="pick">${esc(p.pick)}</span>
+      <span class="stat">${p.prob}% · ${p.odds.toFixed(2)} · ${esc(p.delta)}</span>
+    </div>`).join("");
+  el.innerHTML = head + picks;
+}
+
+function renderRen9(ren9) {
+  const el = $("#ren9");
+  if (!ren9 || !ren9.picks || !ren9.picks.length) {
+    el.innerHTML = '<div class="empty">暂无任选9 方案</div>';
+    return;
+  }
+  const head = `<div class="p-foot" style="border-top:none;padding-top:0;margin-bottom:10px;">
+    第 ${esc(ren9.period)} 期 · 从 ${ren9.n_total} 场挑最稳 ${ren9.n_picked} 场 · 命中9/9才中奖</div>`;
+  const picks = ren9.picks.map((p) => `
+    <div class="leg">
+      <span class="idx">${p.idx}</span>
+      <span>${esc(p.league)} ${esc(p.home)} vs ${esc(p.away)}<span class="kick">${esc(p.kickoff)}</span></span>
+      <span class="pick">${esc(p.pick)}</span>
+      <span class="stat">${p.prob}% · ${p.odds.toFixed(2)} · ${esc(p.delta)}</span>
+    </div>`).join("");
+  el.innerHTML = head + picks;
+}
+
+async function load() {
+  try {
+    const d = await fetch("/api/dashboard").then((r) => r.json());
+    if (d.error && !(d.matches && d.matches.length)) {
+      $("#matches").innerHTML = `<div class="empty warn">${esc(d.error || "无数据")}</div>`;
+      $("#cards").innerHTML = "";
+      $("#wdl14").innerHTML = "";
+      $("#meta").textContent = "无快照";
+      return;
+    }
+    renderCards(d);
+    renderMatches(d.matches);
+    renderParlay(d.parlay);
+    renderWdl14(d.wdl14);
+    renderRen9(d.ren9);
+    $("#meta").textContent = d.fetched_at
+      ? `更新 ${d.fetched_at}`
+      : "更新 —";
+  } catch (err) {
+    $("#meta").textContent = "加载失败: " + err.message;
+  }
+}
+
+$("#refresh").addEventListener("click", load);
+load();
+</script>
+</body>
+</html>

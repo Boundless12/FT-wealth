@@ -75,7 +75,19 @@ class TeamState:
         self.recent.insert(0, res)
 
 
-def make_team_data(name, st: TeamState, hist_diff: float) -> fp.TeamBasicData:
+def get_season_state(state: dict, season_of: dict, team: str, season: int) -> TeamState:
+    """取某队当前赛季状态;赛季切换时重置(每季独立 points/gp/recent)。
+
+    state 存 team -> TeamState(当前赛季),season_of 存 team -> 赛季起始年。
+    """
+    if season_of.get(team) != season:
+        state[team] = TeamState()
+        season_of[team] = season
+    return state[team]
+
+
+def make_team_data(name, st: TeamState, hist_diff: float,
+                   is_cup_match: bool = False) -> fp.TeamBasicData:
     avg_gf = st.gf / st.gp if st.gp else 1.5
     avg_ga = st.ga / st.gp if st.gp else 1.0
     return fp.TeamBasicData(
@@ -84,7 +96,7 @@ def make_team_data(name, st: TeamState, hist_diff: float) -> fp.TeamBasicData:
         avg_goals_for=avg_gf,
         avg_goals_against=avg_ga,
         last6=st.recent[:6],
-        is_cup_match=False,
+        is_cup_match=is_cup_match,
         league_round=st.gp + 1,
         historical_point_diff=hist_diff,
     )
@@ -128,15 +140,17 @@ def team_motivation(rank, n_teams):
     return 5.0
 
 
-def build_theme(home, away, h_state, a_state, h2h_hist, state, away_state=None):
+def build_theme(home, away, h_state, a_state, h2h_hist, state, away_state=None,
+                league_bonus=0.0):
     """客观题材因子:实力←积分差、状态←近6场、战意←排名、交锋←历史对阵。
 
     state 为主队所在联赛的状态表;away_state 为客队所在联赛状态表,默认同 state。
     用于杯赛跨联赛场次时,客队排名在其自身联赛内计算。
+    league_bonus:联赛强度先验增量(杯赛两队国内联赛强度差×权重),默认 0。
     """
     away_state = away_state if away_state is not None else state
     pdiff = h_state.points - a_state.points
-    strength = clamp(5 + pdiff / 10.0, 0, 10)
+    strength = clamp(5 + pdiff / 10.0 + league_bonus, 0, 10)
     h6 = fp.StaticModel.six_game_score(h_state.recent[:6])
     a6 = fp.StaticModel.six_game_score(a_state.recent[:6])
     form = clamp(5 + (h6 - a6) / 3.0, 0, 10)

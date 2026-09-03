@@ -79,6 +79,16 @@ CREATE TABLE IF NOT EXISTS prediction (
 );
 
 CREATE INDEX IF NOT EXISTS idx_fixture_season ON fixture(league, season, date);
+
+CREATE TABLE IF NOT EXISTS opening_odds (
+  match_id TEXT PRIMARY KEY,      -- join same_odds_history.match_id
+  provider_id INTEGER,            -- 14=威廉希尔
+  open_h REAL, open_d REAL, open_a REAL,    -- 初盘 胜/平/负
+  close_h REAL, close_d REAL, close_a REAL, -- 终盘 胜/平/负
+  n INTEGER,                      -- 赔率变化快照数
+  timeline TEXT,                  -- 完整变化序列 JSON(初→终)
+  fetched_at TEXT
+);
 """
 
 
@@ -177,12 +187,64 @@ class Store:
         self.conn.commit()
 
     def result_rows(self, league: str) -> List[sqlite3.Row]:
-        """某联赛按日期升序的赛果行(含队名+全场比分),供基本面重建。"""
+        """某联赛按日期升序的赛果行(含队名+全场比分+欧赔),供基本面重建与回测。"""
         cur = self.conn.execute(
-            "SELECT date, home, away, fthg, ftag, result FROM same_odds_history "
+            "SELECT date, home, away, fthg, ftag, result, "
+            "win_bonus, draw_bonus, lose_bonus FROM same_odds_history "
             "WHERE league=? AND fthg IS NOT NULL AND home IS NOT NULL "
             "ORDER BY date, home, away", (league,))
         return cur.fetchall()
+
+    def result_rows_multi(self, leagues: List[str]) -> List[sqlite3.Row]:
+        """多个联赛按日期升序的赛果行(含 league 列),供杯赛族跨联赛合并。"""
+        if not leagues:
+            return []
+        ph = ",".join("?" for _ in leagues)
+        cur = self.conn.execute(
+            f"SELECT league, date, home, away, fthg, ftag, result, "
+            f"win_bonus, draw_bonus, lose_bonus FROM same_odds_history "
+            f"WHERE league IN ({ph}) AND fthg IS NOT NULL AND home IS NOT NULL "
+            f"ORDER BY date, home, away", leagues)
+        return cur.fetchall()
+
+    def history_leagues(self) -> List[str]:
+        """same_odds_history 中所有有赛果的联赛名(去重,按名排序)。"""
+        cur = self.conn.execute(
+            "SELECT DISTINCT league FROM same_odds_history "
+            "WHERE fthg IS NOT NULL ORDER BY league")
+        return [r["league"] for r in cur.fetchall()]
+
+    # ---------- opening_odds(初盘,幂等续抓) ----------
+    def insert_opening_odds(self, rows: List[dict]):
+        """幂等 upsert 初盘(威廉希尔初盘+终盘+变化序列)。"""
+        sql = ("INSERT OR REPLACE INTO opening_odds "
+               "(match_id, provider_id, open_h, open_d, open_a, "
+               "close_h, close_d, close_a, n, timeline, fetched_at) "
+               "VALUES (:match_id, :provider_id, :open_h, :open_d, :open_a, "
+               ":close_h, :close_d, :close_a, :n, :timeline, :fetched_at)")
+        self.conn.executemany(sql, rows)
+        self.conn.commit()
+
+    def opening_odds_missing_ids(self, limit: int) -> List[sqlite3.Row]:
+        """有欧赔但尚未抓初盘的场次(按日期降序),供续抓跳过已抓。"""
+        cur = self.conn.execute(
+            "SELECT s.match_id, s.date, s.home, s.away, "
+            "s.win_bonus, s.draw_bonus, s.lose_bonus, s.result "
+            "FROM same_odds_history s LEFT JOIN opening_odds o "
+            "ON s.match_id = o.match_id "
+            "WHERE s.win_bonus IS NOT NULL AND o.match_id IS NULL "
+            "ORDER BY s.date DESC LIMIT ?", (limit,))
+        return cur.fetchall()
+
+    def opening_odds_count(self) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM opening_odds").fetchone()[0]
+
+    def latest_result_date(self) -> Optional[str]:
+        """same_odds_history 中最新有赛果的比赛日期(YYYY-MM-DD),空库返回 None。"""
+        cur = self.conn.execute(
+            "SELECT MAX(date) FROM same_odds_history WHERE fthg IS NOT NULL")
+        row = cur.fetchone()
+        return row[0] if row else None
 
     def query_same_odds(self, league: str, win: float, draw: float, lose: float,
                         bucket: float = PROB_BUCKET,

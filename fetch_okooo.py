@@ -20,7 +20,7 @@ from store import Store
 KAJIANG_URL = "https://www.okooo.com/jingcai/kaijiang/"
 ENDODDS_URL = ("https://www.okooo.com/ajax/"
                "?method=odds.sporttery.endodds&format=json"
-               "&LotteryNo={date}&act=get_oupan&index=0&LotteryType=SportteryNWDL")
+               "&LotteryNo={date}&act=get_oupan&index={index}&LotteryType=SportteryNWDL")
 HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"),
@@ -74,9 +74,12 @@ def fetch_kaijiang(date: str) -> list:
     return rows
 
 
-def fetch_endodds(date: str) -> dict:
-    """抓终盘欧赔,返回 {match_id: [胜, 平, 负]}。"""
-    resp = requests.get(ENDODDS_URL.format(date=date), headers=HEADERS, timeout=30)
+def fetch_endodds(date: str, index: int = 0) -> dict:
+    """抓终盘欧赔,返回 {match_id: [胜, 平, 负]}。
+
+    index 选公司: 0=99家平均, 2=澳门, 3=威廉希尔, 4=bet365, 5=立博, 6=bwin。
+    """
+    resp = requests.get(ENDODDS_URL.format(date=date, index=index), headers=HEADERS, timeout=30)
     try:
         return (resp.json() or {}).get("sporttery_endodds_response") or {}
     except ValueError:
@@ -109,6 +112,36 @@ def date_range(start: str, end: str) -> list:
     return dates
 
 
+def backfill_team_score(start: str, end: str, sleep: float = DEFAULT_SLEEP) -> int:
+    """只补全队名+全场比分(跳过欧赔),按 match_id 幂等,返回写入场次数。
+
+    供增量回填复用:predict_live_deprecated 预测前会据此把库中赛果补到昨日。
+    """
+    store = Store()
+    total = 0
+    try:
+        kai_dates = date_range(start, end)
+        for i, date in enumerate(kai_dates, 1):
+            kaijiang = request_with_retry(lambda d=date: fetch_kaijiang(d), f"开奖 {date}")
+            if kaijiang is None:
+                print(f"  [{i}/{len(kai_dates)}] 开奖 {date}: 失败")
+                sleep_jitter(sleep)
+                continue
+            rows = [{
+                "match_id": k["match_id"], "date": date, "league": k["league"],
+                "home": k["home"], "away": k["away"],
+                "fthg": k["fthg"], "ftag": k["ftag"], "result": k["result"],
+            } for k in kaijiang]
+            if rows:
+                store.upsert_team_score(rows)
+                total += len(rows)
+            print(f"  [{i}/{len(kai_dates)}] {date}: 开奖 {len(kaijiang)} 场, 补全 {len(rows)} 场")
+            sleep_jitter(sleep)
+    finally:
+        store.close()
+    return total
+
+
 def main():
     ap = argparse.ArgumentParser(description="抓澳客竞彩历史赛果+欧赔落库")
     ap.add_argument("--start", required=True, help="开始日期 YYYY-MM-DD(开奖/比赛日)")
@@ -124,25 +157,7 @@ def main():
     kai_dates = date_range(args.start, args.end)
 
     if args.team_score:
-        store = Store()
-        total = 0
-        for i, date in enumerate(kai_dates, 1):
-            kaijiang = request_with_retry(lambda d=date: fetch_kaijiang(d), f"开奖 {date}")
-            if kaijiang is None:
-                print(f"  [{i}/{len(kai_dates)}] 开奖 {date}: 失败")
-                sleep_jitter(args.sleep)
-                continue
-            rows = [{
-                "match_id": k["match_id"], "date": date, "league": k["league"],
-                "home": k["home"], "away": k["away"],
-                "fthg": k["fthg"], "ftag": k["ftag"], "result": k["result"],
-            } for k in kaijiang]
-            if rows:
-                store.upsert_team_score(rows)
-                total += len(rows)
-            print(f"  [{i}/{len(kai_dates)}] {date}: 开奖 {len(kaijiang)} 场, 补全 {len(rows)} 场")
-            sleep_jitter(args.sleep)
-        store.close()
+        total = backfill_team_score(args.start, args.end, args.sleep)
         print(f"完成,累计补全 {total} 场队名比分")
         return
 

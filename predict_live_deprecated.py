@@ -1,30 +1,64 @@
-"""实盘前向测试:竞彩实时场次 + 自建 okooo 基本面 → 模型预测 → 落库。
+"""【已废弃 · 过时不准确】基本面实盘预测 — 请改用 follow_market.py。
 
-用法:
-  python predict_live.py
+2026-08-28 结论:基于 24k 场多公司欧赔数据验证,《足球财富》基本面模型(elo/六场/进球/题材)
+预测能力弱于市场欧赔——市场去水隐含 Brier 0.575 已到顶,基本面模型 0.639。
+故本文件的基本面预测已不准确,预测请用 follow_market.py(直接抄市场去水概率)。
 
-流程:抓竞彩当前可售场次(中文联赛/队名) → 从 same_odds_history 重建各联赛基本面
-(TeamState/交锋/上季积分) → 调 calc_match_total_prob 输出融合概率与价值分析 →
-写入 prediction 表。基本面来源为自建 okooo 库,覆盖全部 69 联赛,不再依赖
-football-data.org 与 name_map 中英映射。
+保留此文件仅供历史参考,不再作为预测依据。
+
+原说明(历史):
+  实盘前向测试:竞彩实时场次 + 自建 okooo 基本面 → 模型预测 → 落库。
+  用法: python predict_live.py
+  流程:抓竞彩当前可售场次 → 从 same_odds_history 重建各联赛基本面
+  (TeamState/交锋/上季积分) → 调 calc_match_total_prob 输出融合概率与价值分析 → 写入 prediction 表。
 """
-from datetime import datetime
+import argparse
+from datetime import datetime, date, timedelta
 
 import football_prob as fp
 import backtest
+import config
+import fetch_okooo
 import fetch_sporttery
 import name_alias
 import okooo_fundamentals
 from store import Store
 
 
+def ensure_results_fresh(store: Store):
+    """预测前检查赛果库新鲜度,缺到昨日则主动回填(只补赛果,跳过欧赔)。"""
+    today = date.today()
+    through = today - timedelta(days=1)          # 预测只需截至昨日的赛果
+    latest = store.latest_result_date()
+    if latest and latest >= through.isoformat():
+        return
+    if latest:
+        start = (date.fromisoformat(latest) + timedelta(days=1)).isoformat()
+    else:
+        start = (today - timedelta(days=3)).isoformat()   # 空库兜底补最近 3 天
+    if start > through.isoformat():
+        return
+    print(f"[数据新鲜度] 库最新赛果 {latest or '无'},回填 {start} ~ {through.isoformat()} ...")
+    n = fetch_okooo.backfill_team_score(start, through.isoformat())
+    print(f"[数据新鲜度] 回填完成,新增 {n} 场赛果")
+
+
 def main():
+    ap = argparse.ArgumentParser(description="实盘前向预测(预测前自动补最新赛果)")
+    ap.add_argument("--skip-backfill", action="store_true",
+                    help="跳过赛果新鲜度回填(离线预测)")
+    args = ap.parse_args()
+
+    store = Store()
+    if not args.skip_backfill:
+        ensure_results_fresh(store)
+
     jc_matches = fetch_sporttery.parse(fetch_sporttery.fetch("had"))
     if not jc_matches:
         print("当前无竞彩场次")
+        store.close()
         return
 
-    store = Store()
     fundamentals = {}
     pred_rows = []
     empty_leagues = set()
@@ -47,8 +81,9 @@ def main():
         hist_diff = fh["prior_pts"].get(h_ok, 0) - fh["prior_pts"].get(a_ok, 0)
         h2h_hist = fh["h2h"].get(frozenset((h_ok, a_ok)), [])
 
-        home_data = backtest.make_team_data(h_ok, hs, hist_diff)
-        away_data = backtest.make_team_data(a_ok, as_, 0.0)
+        is_cup = config.is_cup_league(l_ok)
+        home_data = backtest.make_team_data(h_ok, hs, hist_diff, is_cup)
+        away_data = backtest.make_team_data(a_ok, as_, 0.0, is_cup)
         theme = backtest.build_theme(h_ok, a_ok, hs, as_, h2h_hist, fh["state"])
 
         odds = fp.MatchOdds(m["win_bonus"], m["draw_bonus"], m["lose_bonus"])

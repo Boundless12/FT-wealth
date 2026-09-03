@@ -4,6 +4,8 @@
 
 > 彩票仅娱乐，模型输出仅为数学推演，不构成投注建议。
 
+> ⚠️ **2026-08-28 重要结论**：基于 24k 场多公司欧赔数据验证，《足球财富》基本面模型（埃罗/六场/进球/题材）预测能力**弱于市场欧赔**——市场去水隐含 Brier 0.575 已到顶，基本面模型 0.639。**预测请直接抄市场**（`follow_market.py`），基本面预测（`predict_live_deprecated.py` 等）仅作历史参考，不再作为预测依据。
+
 ---
 
 ## 1. 程序框架
@@ -23,8 +25,11 @@
 │ backtest.py             回测引擎（无前视重建基本面 + 客观题材映射）      │
 │ metrics.py              Brier / LogLoss / 命中率 / 校准 / 价值 ROI      │
 │ tune.py                 参数网格搜索（按赛季切分）                      │
-├─ 实盘层（轨B「D」：前向测试）──────────────────────────────────────┤
-│ predict_live.py         竞彩实时 + 基本面 → 预测 → prediction 表        │
+├─ 实盘层（前向）──────────────────────────────────────────────────┤
+│ follow_market.py        欧赔实时 → 去水 → 市场隐含概率 + 3串1推选 + 看板 │
+│ parlay_pick.py          3串1 方案自动推选（稳健/价值/临场三策略）        │
+│ webapp.py + webapp/     手机看板（PWA，FastAPI 只读快照）               │
+│ predict_live_deprecated.py  基本面预测（已废弃，见 follow_market.py）    │
 │ track.py                回填赛果 → 前向命中率 / Brier / ROI             │
 └──────────────────────────────────────────────────────────────────┘
 ```
@@ -36,7 +41,7 @@
 | football-data.co.uk | 历史赛果 + 欧洲赔率（行内对齐） | 轨A 算法回测（无需队名映射） |
 | football-data.org | 积分榜 + 历史赛果（英文名，token 认证） | 实盘基本面 / 轨B |
 | sporttery | 竞彩奖金 + 中文队名（实时） | 实盘竞彩奖金 / 轨B |
-| okooo（澳客网） | 竞彩历史赛果 + 完整三路欧赔 | 同奖回查历史库（**待执行**，有 WAF 限制） |
+| okooo（澳客网） | 竞彩历史赛果 + 完整三路欧赔（endodds 接口，99家平均/威廉希尔/立博等） | 同奖回查历史库 + `follow_market.py` 实时赛程/欧赔（有 WAF，需慢速分批） |
 
 **数据库**：SQLite 文件 `ft_wealth.db`，核心表 `fixture`（赛果+赔率）、`jingcai_match`（竞彩奖金）、`prediction`（实盘预测）、`same_odds_history`（同奖回查历史库，含去水隐含概率）。
 
@@ -108,10 +113,10 @@
 ## 4. 环境与安装
 
 - Python 3.10+
-- 依赖：`requests`（其余用标准库 `sqlite3` / `csv`）
+- 依赖：`requests`（抓取）、`fastapi` + `uvicorn`（手机看板）；其余用标准库 `sqlite3` / `csv`
 
 ```bash
-pip install requests
+pip install requests fastapi uvicorn
 # 需要 football-data.org 时（免费版 TIER_ONE，10 次/分钟）
 export FOOTBALL_DATA_TOKEN=你的token   # Windows PowerShell: $env:FOOTBALL_DATA_TOKEN="..."
 ```
@@ -120,12 +125,33 @@ export FOOTBALL_DATA_TOKEN=你的token   # Windows PowerShell: $env:FOOTBALL_DAT
 
 ## 5. 使用方法
 
-### 预测
+### 预测 + 跟盘 + 手机看板
 
 ```bash
-# 实盘预测（全自动）：拉今日竞彩场次 + 自建 okooo 基本面 → 输出预测 + 价值分析 + 落库
-python predict_live.py
+# 抓欧赔场次 → 去水输出隐含概率 + 3串1推选 + 胜负彩14场推选 + 任九推选 → 写快照 → 推送企业微信
+python follow_market.py              # 需先配置 WECOM_WEBHOOK 环境变量，否则跳过推送
+
+# 手机看板：手机连同一 WiFi，浏览器打开 http://<电脑局域网IP>:8000（启动时打印地址）
+python webapp.py --port 8000         # 单独启动看板（不抓取，只读快照）
+
+# 基本面预测（已废弃，仅历史参考）
+python predict_live_deprecated.py
 ```
+
+**企业微信推送**（可选）：`follow_market.py` 跑完会把 竞彩3串1 + 胜负彩14场 + 任选9 推选摘要推到企业微信群机器人。任九若恰是14场的前 9 场（当前「挑最稳9场」实现恒成立），推送时自动省略任九避免重复。设置环境变量：
+
+```bash
+# Windows PowerShell
+$env:WECOM_WEBHOOK="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=你的key"
+# Windows CMD（持久）
+setx WECOM_WEBHOOK "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=你的key"
+# Linux/macOS
+export WECOM_WEBHOOK="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=你的key"
+```
+
+未配置时 `follow_market.py` 会打印提示并跳过推送。
+
+**手机看板**（仿 chanlun 的 PWA 设计）：`follow_market.py` 抓取后写 `output/dashboard.json` 快照，`webapp.py`（FastAPI）只读该快照提供 `/api/dashboard`，前端在 `webapp/`（`index.html` + `manifest.json` + `sw.js`，可「添加到主屏幕」）。看板展示：在售场次欧赔+去水概率、竞彩3串1方案、胜负彩14场方案、任选9方案。计算与展示分离——看板不重新抓取，重跑 `follow_market.py` 即更新数据。
 
 ### 回测与调参（轨A）
 
@@ -162,7 +188,7 @@ python fetch_okooo.py --start 2024-08-01 --end 2024-08-31
 **算法**
 - 跨联赛杯赛缺「联赛等级先验」，导致强队被低估（当前最大短板）。
 - 只做胜平负(had)，让球(hhad)/比分未做。
-- name_map 首版可能有中文名对不上 sporttery 实际返回，靠 `predict_live.py` 的「未匹配」清单人工补。
+- name_map 首版可能有中文名对不上 sporttery 实际返回，靠 `predict_live_deprecated.py` 的「未匹配」清单人工补。
 
 **工程**
 - 调参网格可加六场映射概率、价值阈值等维度。

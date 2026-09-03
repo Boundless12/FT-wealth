@@ -7,3 +7,8 @@ ft_wealth.db
 
 # Claude Code 本地配置
 .claude/
+
+# 数据文件与运行产物(过大或可再生成)
+*.xlsx
+*.log
+output/
