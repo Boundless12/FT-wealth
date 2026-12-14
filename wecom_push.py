@@ -41,52 +41,60 @@ def push_markdown(content: str) -> bool:
         return False
 
 
-def _ren9_redundant(dash) -> bool:
-    """任九是否恰为胜负彩14场的前 9 场(当前「挑最稳9场」实现恒成立), 是则推送可省。"""
-    wdl14 = dash.get("wdl14")
-    ren9 = dash.get("ren9")
-    if not (wdl14 and ren9 and wdl14.get("picks") and ren9.get("picks")):
-        return False
-    w9 = [c.get("idx") for c in wdl14["picks"][:9]]
-    r9 = [c.get("idx") for c in ren9["picks"]]
-    return len(r9) == 9 and w9 == r9
+RESULT_CODE = {"胜": "3", "平": "1", "负": "0"}   # 足彩记法: 3=胜 1=平 0=负
+RESULT_LEGEND = "3=胜 1=平 0=负"
+RESULT_COLOR = "warning"   # 企业微信 markdown 颜色: info=绿 warning=橙 comment=灰
+GAP = ["", "　", ""]       # 企业微信会吞掉纯空行, 用全角空格撑一行, 保证块间看得出间隔
+
+
+def _code(c: dict) -> str:
+    """场次结果的足彩数字记法(3=胜 1=平 0=负), 便于对照投注单。"""
+    return RESULT_CODE.get(str(c.get("pick", ""))[:1], "-")
+
+
+def _pick_lines(picks) -> list:
+    """任九推选场次 → markdown 行(序. **联赛 主 vs 客 → 选项** 橙色结果数字 · 概率)。
+
+    结果数字放在加粗外、改用 <font color>: 企业微信下加粗时灵时不灵,
+    橙色数字一眼可辨, 也方便直接照抄到投注单。
+    """
+    return [f"{c['idx']}. **{c['league']} {c['home']} vs {c['away']} → {c['pick']}** "
+            f"<font color='{RESULT_COLOR}'>{_code(c)}</font> · {c['prob']}%"
+            for c in picks]
 
 
 def build_message(dash: dict) -> str:
-    """由看板快照 dash 组装 markdown 摘要(3串1 + 胜负彩14场 + 任选9 推选)。"""
-    lines = [
-        f"## 足彩跟盘推选 {dash.get('fetched_at', '')}",
-        f"> 竞彩可售场次 **{dash.get('n_matches', 0)}** 场 · 欧赔去水(市场最优预测, 非盈利建议)",
-    ]
+    """由看板快照 dash 组装推送: 只有任选9原方案 + 任选9魔法两块。
 
-    parlay = dash.get("parlay")
-    if parlay and parlay.get("groups"):
-        lines.append("")
-        lines.append("### 竞彩 3串1 方案")
-        for g in parlay["groups"]:
-            lines.append(f"**{g['name']}**({g['desc']}) · 全中率 {g['hit']}% · 欧赔串 {g['odds_parlay']}")
-            for l in g.get("legs", []):
-                lines.append(f"- {l['league']} {l['home']} vs {l['away']} · "
-                             f"选 **{l['pick']}** {l['prob']}%")
+    竞彩场次/3串1/胜负彩14场一律不进推送, 保持手机上一屏看完、可照单投注;
+    每场结果带足彩数字记法(3=胜 1=平 0=负), 魔法块不标注改了哪几场。
+    块标题不用 # 标题(企业微信下 # 标题紧邻那一行的加粗不生效), 只用空行分隔。
+    """
+    ren9 = dash.get("ren9") or {}
+    magic = dash.get("ren9_magic") or {}
+    period = ren9.get("period") or magic.get("period", "")
 
-    wdl14 = dash.get("wdl14")
-    if wdl14 and wdl14.get("picks"):
-        lines.append("")
-        lines.append(f"### 胜负彩14场 第 {wdl14.get('period', '')} 期")
-        for c in wdl14["picks"]:
-            lines.append(f"{c['idx']}. {c['league']} {c['home']} vs {c['away']} · "
-                         f"选 **{c['pick']}** {c['prob']}%")
+    lines = [f"任选9 第 {period} 期 (记法 {RESULT_LEGEND})"]
 
-    ren9 = dash.get("ren9")
-    if ren9 and ren9.get("picks") and not _ren9_redundant(dash):
-        lines.append("")
-        lines.append(f"### 任选9 第 {ren9.get('period', '')} 期")
-        for c in ren9["picks"]:
-            lines.append(f"{c['idx']}. {c['league']} {c['home']} vs {c['away']} · "
-                         f"选 **{c['pick']}** {c['prob']}%")
+    if ren9.get("picks"):
+        lines += GAP + ["**原方案 · 挑最稳9场**", ""] + _pick_lines(ren9["picks"])
+    else:
+        lines += GAP + ["暂无任九数据(当期未开售或抓取失败)"]
 
-    lines.append("")
-    lines.append("⚠️ 足彩为奖池玩法, 市场有效无正期望; 仅作参考")
+    if magic.get("picks"):
+        lines += GAP + ["**用魔法打败魔法 · 随机改4场**", ""] + _pick_lines(magic["picks"])
+
+    for key, title in (("ren9_combo_8", "8元复式 · 4注"), ("ren9_combo_16", "16元复式 · 8注")):
+        combo = dash.get(key) or {}
+        legs = combo.get("legs") or []
+        if not legs:
+            continue
+        lines += GAP + [f"**{title}** · 双选 {len(combo.get('double_idx') or [])} 场 · 覆盖 {combo.get('cover', '—')}%", ""]
+        lines += [f"{c['idx']}. {c['home']}vs{c['away']} <font color='{RESULT_COLOR}'>{c['codes']}</font>"
+                  for c in legs if c.get("is_double")]
+        lines += ["未标场次照原方案(全选首方向)"]
+        lines += ["注: " + " ".join(t["codes"] for t in (combo.get("tickets") or []))]
+
     return "\n".join(lines)
 
 
@@ -104,6 +112,11 @@ if __name__ == "__main__":
             "period": "26117",
             "picks": [{"idx": 3, "league": "英超", "home": "曼城", "away": "利物浦",
                        "pick": "胜(曼城)", "prob": 72.0}],
+        },
+        "ren9_magic": {
+            "period": "26117",
+            "picks": [{"idx": 3, "league": "英超", "home": "曼城", "away": "利物浦",
+                       "pick": "平", "prob": 21.0}],
         },
     }
     push_markdown(build_message(demo))

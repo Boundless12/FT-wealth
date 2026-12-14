@@ -99,6 +99,21 @@
     <div id="ren9"></div>
   </section>
 
+  <section class="panel">
+    <div class="section-title">任选9 · 用魔法打败魔法</div>
+    <div id="ren9magic"></div>
+  </section>
+
+  <section class="panel">
+    <div class="section-title">任选9 · 8元复式(4注)</div>
+    <div id="ren9combo8"></div>
+  </section>
+
+  <section class="panel">
+    <div class="section-title">任选9 · 16元复式(8注)</div>
+    <div id="ren9combo16"></div>
+  </section>
+
   <div class="footnote" id="footnote">
     ⚠️ 市场有效, 无正期望优势; 押最可能方向长期亏欧赔/竞彩抽水。本页仅作参考, 非盈利建议。
   </div>
@@ -221,6 +236,52 @@ function renderRen9(ren9) {
   el.innerHTML = head + picks;
 }
 
+function renderRen9Magic(ren9) {
+  const el = $("#ren9magic");
+  if (!ren9 || !ren9.picks || !ren9.picks.length) {
+    el.innerHTML = '<div class="empty">暂无「用魔法打败魔法」方案</div>';
+    return;
+  }
+  const head = `<div class="p-foot" style="border-top:none;padding-top:0;margin-bottom:10px;">
+    第 ${esc(ren9.period)} 期 · 随机改4场(反转=第二概率/平局) · 命中9/9才中奖</div>`;
+  const picks = ren9.picks.map((p) => {
+    const mark = p.changed
+      ? ` <span class="pick" style="color:var(--warn)">←${esc(p.orig_pick)}·${esc(p.kind)}</span>`
+      : "";
+    return `<div class="leg">
+      <span class="idx">${p.idx}</span>
+      <span>${esc(p.league)} ${esc(p.home)} vs ${esc(p.away)}<span class="kick">${esc(p.kickoff)}</span></span>
+      <span class="pick">${esc(p.pick)}</span>
+      <span class="stat">${p.prob}% · ${p.odds.toFixed(2)} · ${esc(p.delta)}</span>${mark}
+    </div>`;
+  }).join("");
+  el.innerHTML = head + picks;
+}
+
+function renderCombo(plan, elId) {
+  const el = $(elId);
+  if (!plan || !plan.legs || !plan.legs.length) {
+    el.innerHTML = '<div class="empty">暂无复式方案</div>';
+    return;
+  }
+  const head = `<div class="p-foot" style="border-top:none;padding-top:0;margin-bottom:10px;">
+    ${esc(plan.label)} · 双选 ${plan.double_idx.length} 场 · 覆盖命中 ${esc(plan.cover)}% · 记法 3=胜 1=平 0=负</div>`;
+  const legs = plan.legs.map((l) => `
+    <div class="leg">
+      <span class="idx">${l.idx}</span>
+      <span>${esc(l.league)} ${esc(l.home)} vs ${esc(l.away)}</span>
+      <span class="pick"${l.is_double ? ' style="color:var(--warn)"' : ''}>${esc(l.dirs.join(' + '))}</span>
+      <span class="stat mono">${esc(l.codes)}</span>
+    </div>`).join("");
+  const tickets = (plan.tickets || []).map((t) => `
+    <div class="leg"><span class="idx">${t.n}</span>
+      <span class="mono">${esc(t.codes)}</span>
+      <span class="stat">${esc(t.dirs.join(' · '))} · ${t.prob}%</span>
+    </div>`).join("");
+  el.innerHTML = head + legs +
+    `<div class="p-foot" style="margin-top:8px">展开注单(照单投注)</div>` + tickets;
+}
+
 async function load() {
   try {
     const d = await fetch("/api/dashboard").then((r) => r.json());
@@ -236,6 +297,9 @@ async function load() {
     renderParlay(d.parlay);
     renderWdl14(d.wdl14);
     renderRen9(d.ren9);
+    renderRen9Magic(d.ren9_magic);
+    renderCombo(d.ren9_combo_8, "#ren9combo8");
+    renderCombo(d.ren9_combo_16, "#ren9combo16");
     $("#meta").textContent = d.fetched_at
       ? `更新 ${d.fetched_at}`
       : "更新 —";
